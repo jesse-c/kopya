@@ -1,45 +1,47 @@
 name: CD
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency: kopya-release
 
 on:
   workflow_dispatch:
 
 jobs:
   version:
+    if: github.ref == 'refs/heads/main'
     name: Version
     runs-on: ubuntu-latest
-    outputs:
-      artifact-id: ${{ steps.upload.outputs.artifact-ids }}
 
     steps:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
 
-      - name: Set-up Just
-        uses: extractions/setup-just@v4
+      - name: Record existing tags
+        run: git tag --list | LC_ALL=C sort > "$RUNNER_TEMP/tags-before"
 
       - name: Bump version
-        id: release
         uses: cocogitto/cocogitto-action@v4
         with:
-          release: true
+          command: bump
+          args: --auto
           git-user: '${{ github.actor }}'
           git-user-email: '${{ github.actor }}@users.noreply.github.com'
 
-      - name: Place version for later workflows
-        run: echo "${{ steps.release.outputs.version }}" > version
-
-      - name: Place version for build
-        run: just version '${{ steps.release.outputs.version }}'
-
-      - name: Generate changelog
-        run: cog changelog --at ${{ steps.release.outputs.version }} -t full_hash > GITHUB_CHANGELOG.md
+      - name: Identify the new tag and generate its changelog
+        run: |
+          export LC_ALL=C
+          git tag --list | sort > "$RUNNER_TEMP/tags-after"
+          comm -13 "$RUNNER_TEMP/tags-before" "$RUNNER_TEMP/tags-after" > version
+          test "$(wc -l < version)" -eq 1
+          tag=$(cat version)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(git rev-parse "$tag^{commit}")" = "$GITHUB_SHA"
+          cog changelog --at "$tag" -t full_hash > GITHUB_CHANGELOG.md
 
       - name: Upload artifacts
-        id: upload
         uses: actions/upload-artifact@v7
         with:
           overwrite: true
@@ -47,41 +49,36 @@ jobs:
           path: |
             GITHUB_CHANGELOG.md
             version
-            Sources/Version.swift
 
   build:
     name: Build
     runs-on: macos-latest
     needs: version
-    outputs:
-      artifact-id: ${{ steps.upload.outputs.artifact-ids }}
 
     steps:
       - uses: actions/checkout@v6
 
-      - name: Set-up Swift
-        uses: swift-actions/setup-swift@v3
+      - name: Setup tools
+        uses: jdx/mise-action@v4
         with:
-          swift-version: "6.2.3"
-
-      - name: Set-up Just
-        uses: extractions/setup-just@v4
+          install: true
+          github_token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Download artifacts
         uses: actions/download-artifact@v8
         with:
           name: version
-          artifact-ids: ${{ needs.version.outputs.artifact-id }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build
-        run: just release
-
-      - name: Find binary
-        run: cp ./.build/release/kopya kopya
+      - name: Build CLI and app archive
+        run: |
+          version=$(cat version)
+          mise run version "$version"
+          mise run build-app
+          cp .build/release/kopya kopya
+          lipo kopya -verify_arch arm64
+          test "$(plutil -extract CFBundleShortVersionString raw build/Kopya.app/Contents/Info.plist)" = "${version#v}"
 
       - name: Upload artifacts
-        id: upload
         uses: actions/upload-artifact@v7
         with:
           name: build
@@ -90,36 +87,33 @@ jobs:
             GITHUB_CHANGELOG.md
             version
             kopya
+            build/Kopya.app.zip
 
   release:
     name: Release
     runs-on: ubuntu-latest
     needs: build
+    permissions:
+      contents: write
 
     steps:
       - uses: actions/checkout@v6
-
-      - name: Set-up Just
-        uses: extractions/setup-just@v4
 
       - name: Download artifacts
         uses: actions/download-artifact@v8
         with:
           name: build
-          artifact-ids: ${{ needs.version.outputs.artifact-id }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Get version
-        id: get_version
-        run: echo "VERSION=$(cat version)" >> $GITHUB_OUTPUT
-
-      - name: Create release
-        id: create_release
-        uses: softprops/action-gh-release@v3
+      - name: Publish a new release for the exact build commit
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          name: ${{ steps.get_version.outputs.VERSION }}
-          body_path: GITHUB_CHANGELOG.md
-          tag_name: ${{ steps.get_version.outputs.VERSION }}
-          files: kopya
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(cat version)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          existing=$(git ls-remote --refs origin "refs/tags/$tag")
+          if [[ -n "$existing" ]]; then
+            echo "Refusing to reuse existing tag $tag" >&2
+            exit 1
+          fi
+          gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" \
+            --notes-file GITHUB_CHANGELOG.md kopya build/Kopya.app.zip

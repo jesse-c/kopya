@@ -91,8 +91,33 @@ mise install
 description = "Install the application"
 run = """
 #!/usr/bin/env bash
+set -eu
 LOCAL_BIN_PATH="${LOCAL_BIN_PATH:-$HOME/.local/bin}"
+if [ -L "$LOCAL_BIN_PATH/kopya" ]; then
+    echo "Remove the existing kopya symlink before installing the standalone CLI." >&2
+    exit 1
+fi
 mkdir -p "$LOCAL_BIN_PATH"
 cp ./.build/release/kopya "$LOCAL_BIN_PATH"/kopya
 echo "Installed Kopya to $LOCAL_BIN_PATH/kopya"
+"""
+
+[tasks.build-app]
+description = "Build and archive Kopya.app"
+depends = ["release"]
+run = "./scripts/build-app.sh .build/release/kopya"
+
+[tasks.install-app]
+description = "Install the built app in /Applications"
+run = "./scripts/install-app.sh"
+
+[tasks.link-cli]
+description = "Link the installed app's executable into the local bin directory"
+run = """
+set -eu
+binary="${APPLICATIONS_DIR:-/Applications}/Kopya.app/Contents/MacOS/kopya"
+test -x "$binary"
+bin="${LOCAL_BIN_PATH:-$HOME/.local/bin}"
+mkdir -p "$bin"
+ln -s "$binary" "$bin/kopya"
 """

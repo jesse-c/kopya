@@ -26,5 +26,3 @@ path = "CHANGELOG.md"
 authors = [{ username = "jesse-c", signature = "Jesse Claven" }]
 
 [bump_profiles]
-
-[packages]
