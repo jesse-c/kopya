@@ -7,31 +7,63 @@ on:
     branches: [ "main" ]
 
 jobs:
-  build-test:
-    name: Build and Test
+  build:
+    name: Build
     runs-on: macos-latest
 
     steps:
-      - uses: actions/checkout@v6
+      - &checkout
+        uses: actions/checkout@v6
         with:
           # Avoid the synthetic merge commit that GitHub creates for PRs,
           # which breaks cocogitto's conventional commit check.
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
-      - name: Setup tools
+      - &setup
+        name: Setup tools
         uses: jdx/mise-action@v4
         with:
           install: true
           github_token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Version
+      - &version
+        name: Version
         run: mise run version
 
       - name: Check
         run: mise run check-all
 
-      - name: Build
-        run: mise run debug
+      - name: Build and verify release package
+        run: |
+          mise run version v1.2.3
+          mise run build-app
+          lipo .build/release/kopya -verify_arch arm64
+          ditto -x -k build/Kopya.app.zip "$RUNNER_TEMP/unpacked"
+          app="$RUNNER_TEMP/unpacked/Kopya.app"
+          codesign --verify --strict "$app"
+          test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = 1.2.3
+          test "$(plutil -extract CFBundleVersion raw "$app/Contents/Info.plist")" = 1.2.3
+          test "$("$app/Contents/MacOS/kopya" --version)" = "$(.build/release/kopya --version)"
+          export APPLICATIONS_DIR="$RUNNER_TEMP/Applications" LOCAL_BIN_PATH="$RUNNER_TEMP/bin"
+          mise run install-app
+          mise run link-cli
+          test "$("$LOCAL_BIN_PATH/kopya" --version)" = "$(.build/release/kopya --version)"
+          if mise run install; then
+            echo "Standalone install followed the app symlink" >&2
+            exit 1
+          fi
+          codesign --verify --strict "$APPLICATIONS_DIR/Kopya.app"
+          touch "$APPLICATIONS_DIR/Kopya.app/obsolete"
+          mise run install-app
+          test ! -e "$APPLICATIONS_DIR/Kopya.app/obsolete"
+          codesign --verify --strict "$APPLICATIONS_DIR/Kopya.app"
 
+  test:
+    name: Test
+    runs-on: macos-latest
+    steps:
+      - *checkout
+      - *setup
+      - *version
       - name: Test
         run: mise run test
